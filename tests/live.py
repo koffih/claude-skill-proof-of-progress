@@ -5,7 +5,7 @@ env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "PROGR
 pid, fd = pty.fork()
 if pid == 0:
     os.chdir(cwd)
-    os.execvpe("claude", ["claude", "--model", "haiku", "--allowedTools", "Bash", "Write", "Read"], {**env, "TERM": "xterm-256color"})
+    os.execvpe("claude", ["claude", "--model", "haiku", "--allowedTools", "Bash", "Write", "Read"], {**env, "TERM": "xterm-256color", "PROGRESS_HOME": cwd + "/.store", "PROGRESS_LANG": "fr"})
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 220, 0, 0))
 buf, sent, t0, last, hit, trusted, plain, asked, moved = "", 0, time.time(), time.time(), None, False, "", 0, 0
 while time.time() - t0 < limit:

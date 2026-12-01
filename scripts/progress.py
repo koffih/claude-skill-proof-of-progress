@@ -17,16 +17,17 @@ GROWTH = [1.0] * 7 + [1.2, 1.4, 1.8]     # final task count / first task count
 GAP_CAP = 30 * 60                        # a longer silence inside a turn is not work
 BG_CAP = 60 * 60                         # same, while background tasks are running
 MIN_TASK = 20                            # seconds; below, a finished task was not measured
+OWN_ENOUGH = 10
 NAG_UNDECLARED, NAG_STALE = 6, 25        # tool calls before reminding the agent
 MARK = "proof-of-progress"
 
 TXT = {
- "fr": dict(tasks="tâches", proven="prouvées", declared="déclarées sans preuve", active="actif", left="reste", about="environ",
+ "fr": dict(tasks="tâches", proven="prouvée(s)", proven1="prouvée", declared="déclarées sans preuve", active="actif", left="reste", about="environ",
             p80="8 chances sur 10 sous", added="ajoutée(s) en route", waiting="en attente de", you="vous", now="en cours", done="terminé",
             none="aucune tâche", first="estimation initiale, large", undecl="chantier non déclaré", acts="actions", blocked="rien ne peut avancer sans réponse",
             state=dict(todo="à faire", doing="en cours", done="fait", waiting="en attente", dropped="abandonnée"), fin="chantier terminé",
             planned="prévu au départ", verdict="preuve finale", nothing="tâches finies, preuve finale manquante", closed="tâches finies, chantier à clore"),
- "en": dict(tasks="tasks", proven="proven", declared="declared, no proof", active="active", left="left", about="about",
+ "en": dict(tasks="tasks", proven="proven", proven1="proven", declared="declared, no proof", active="active", left="left", about="about",
             p80="8 in 10 chance under", added="added on the way", waiting="waiting on", you="you", now="now", done="finished",
             none="no task", first="first estimate, wide", undecl="undeclared work", acts="actions", blocked="nothing can move without an answer",
             state=dict(todo="to do", doing="doing", done="done", waiting="waiting", dropped="dropped"), fin="work finished",
@@ -51,16 +52,29 @@ def load(p, default=None):
 def save(p, data):
     os.makedirs(os.path.dirname(p), exist_ok=True)
     tmp = f"{p}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
     os.replace(tmp, p)
 
 
+class Busy(Exception):
+    pass
+
+
 @contextlib.contextmanager
-def locked():
+def locked(wait=8.0):
+    """Never held during anything slow; never waited for long."""
     os.makedirs(HOME, mode=0o700, exist_ok=True)
     with open(path(".lock"), "w") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        end = time.time() + wait
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() > end:
+                    raise Busy("the store is locked by another process")
+                time.sleep(0.03)
         yield
 
 
@@ -89,9 +103,13 @@ def work_path(wid):
     return path("works", safe(wid) + ".json")
 
 
+def valid(w):
+    return isinstance(w, dict) and all(k in w for k in ("id", "title", "created", "active", "tasks", "cwd"))
+
+
 def works():
     out = [load(f) for f in glob.glob(path("works", "*.json"))]
-    return sorted((w for w in out if w), key=lambda w: w["created"])
+    return sorted((w for w in out if valid(w)), key=lambda w: w["created"])
 
 
 def my_sid():
@@ -101,7 +119,7 @@ def my_sid():
 def current(wid=None):
     wid = wid or session(my_sid()).get("work")
     w = load(work_path(wid)) if wid else None
-    if not w:
+    if not valid(w):
         sys.exit("no work bound to this session: `progress.py start \"title\" -t \"task\" ...`, or `progress.py use ID`")
     return w
 
@@ -141,7 +159,9 @@ def history():
                 out.append(json.loads(line))
     except OSError:
         pass
-    return [h for h in out if h.get("active", 0) > 0.5 and h.get("w1", 0) > 0]
+    out = [h for h in out if h.get("active", 0) > 0.5 and h.get("w1", 0) > 0]
+    own = [h for h in out if not str(h.get("id", "")).startswith("proof:")]
+    return own if len(own) >= OWN_ENOUGH else out    # enough works measured task by task: they replace the imported ones
 
 
 def params(hist):
@@ -252,8 +272,10 @@ def proof_engine():
 
 def verdict(w):
     eng = proof_engine()
-    if not (w.get("proof") and eng and os.path.isdir(w["proof"])):
+    if not w.get("proof"):
         return None
+    if not eng or not os.path.isdir(w["proof"]):
+        return "NOT DONE (proof-of-done or the proof folder is missing)"
     try:
         r = subprocess.run([sys.executable, eng, "verdict"], cwd=w["proof"], capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired:
@@ -311,7 +333,7 @@ def table(w):
     for x in w["tasks"]:
         tail = f"  {dur(x['active'] / 60)}" if x["active"] else ""
         if x["state"] == "done":
-            tail += f"  [{T['proven'][:-1] if is_proven(x, ids) else (T['declared'] if w.get('proof') else T['state']['done'])}]"
+            tail += f"  [{T['proven1'] if is_proven(x, ids) else (T['declared'] if w.get('proof') else T['state']['done'])}]"
         elif x["state"] != "todo":
             tail += f"  [{T['state'][x['state']]}]"
         out.append(f"  {mark[x['state']]} {x['id']:<4}{x['size']:<3}{x['text']}{tail}" + ("  +" if x.get("added") else ""))
@@ -367,12 +389,18 @@ def put(w):
 
 
 def cmd_start(a):
+    if a.proof and not os.path.isfile(os.path.join(os.path.expanduser(a.proof), ".proof", "acceptance.md")):
+        sys.exit(f"no .proof/acceptance.md in {a.proof}")
     with locked():
+        old = load(work_path(session(my_sid()).get("work"))) if session(my_sid()).get("work") else None
+        if valid(old) and not old.get("closed") and any(x["state"] != "done" for x in live(old)) and not a.replace:
+            sys.exit(f"this session already follows {old['id']} (open tasks). Subagents must not declare works. "
+                     f"To add to it: add \"task\". To switch on purpose: start ... --replace (back with: use {old['id']}).")
         base = re.sub(r"[^a-z0-9]+", "-", a.title.lower()).strip("-")[:32].strip("-") or "work"
         wid, i = base, 2
         while os.path.exists(work_path(wid)):
             wid, i = f"{base}-{i}", i + 1
-        w = {"id": wid, "title": a.title, "cwd": os.getcwd(), "created": time.time(), "active": 0.0, "tasks": [], "steps": [],
+        w = {"id": wid, "title": a.title, "cwd": os.getcwd(), "created": time.time(), "active": 0.0, "tasks": [],
              "proof": os.path.abspath(os.path.expanduser(a.proof)) if a.proof else None}
         s = session(my_sid())
         w["active"] = s.get("carry", 0.0) if s and not s.get("work") else 0.0   # work already done in this turn before declaring
@@ -392,6 +420,8 @@ def mutate(fn):
     def run(a):
         with locked():
             w = current(a.work)
+            if w.get("closed"):
+                sys.exit(f"{w['id']} is closed: start a new work")
             tick_session(my_sid(), time.time(), w)
             fn(w, a)
             put(w)
@@ -409,15 +439,22 @@ def do_begin(w, a):
     for tid in a.ids:
         x = find(w, tid)
         x["state"] = "doing"
-        x.pop("on", None), x.pop("why", None)
+        for k in ("on", "why", "done_at"):
+            x.pop(k, None)
 
 
 def do_done(w, a):
+    now = time.time()
     for tid in a.ids:
         x = find(w, tid)
         if x["state"] != "done":
-            x["state"], x["done_at"] = "done", time.time()
-            w["steps"].append([weight(x), round(w["active"] / 60, 3)])
+            x["state"], x["done_at"] = "done", now
+    # tasks ticked together were done during the same stretch: share its time by weight
+    group = [x for x in w["tasks"] if x["state"] == "done" and now - x.get("done_at", 0) < 30]
+    if len(group) > 1 and any(x["active"] < MIN_TASK for x in group):
+        tot, wt = sum(x["active"] for x in group), sum(map(weight, group))
+        for x in group:
+            x["active"] = tot * weight(x) / wt
     auto_begin(w)
 
 
@@ -453,31 +490,47 @@ def cmd_list(a):
             print(f"[{w['id']}]\n{gauge(w)}\n")
 
 
+def steps_of(L):
+    out, cum = [], 0.0
+    for x in sorted((x for x in L if x.get("done_at")), key=lambda x: x["done_at"]):
+        cum += x["active"] / 60
+        out.append([weight(x), round(cum, 3), round(x["active"] / 60, 3)])
+    return out
+
+
 def cmd_close(a):
     with locked():
         w = current(a.work)
+        if w.get("closed"):
+            sys.exit(f"{w['id']} is already closed")
         tick_session(my_sid(), time.time(), w)
+        put(w)
         left = [x["id"] for x in live(w) if x["state"] != "done"]
-        if left and not a.force:
-            sys.exit(f"open tasks: {', '.join(left)}. Finish or drop them, or close with --force \"reason\".")
-        v = verdict(w)
-        if v and not v.startswith("DONE") and not a.force:
-            sys.exit(f"proof verdict is {v}: the work is not closed. Prove it, or close with --force \"reason\".")
-        w.update(closed=time.time(), verdict=v, forced=a.force)
+    if left and not a.force:
+        sys.exit(f"open tasks: {', '.join(left)}. Finish or drop them, or close with --force \"reason\".")
+    v = verdict(w)                           # slow: outside the lock
+    if v and not v.startswith("DONE") and not a.force:
+        sys.exit(f"proof verdict is {v}: the work is not closed. Prove it, or close with --force \"reason\".")
+    with locked():
+        w = current(w["id"])
+        if w.get("closed"):
+            sys.exit(f"{w['id']} is already closed")
         L = [x for x in live(w) if x["state"] == "done"]
+        w.update(closed=time.time(), verdict=v, forced=a.force)
+        w["updated"] = time.time()
+        save(work_path(w["id"]), w)
         if not a.force and L and w["active"] > 30 and sum(map(weight, measured(L))) >= 0.67 * sum(map(weight, L)):
             h = {"id": w["id"], "at": w["created"], "active": round(w["active"] / 60, 2), "n0": w["n0"], "n1": len(L), "w0": w["w0"],
-                 "w1": sum(map(weight, L)), "steps": w["steps"], "p0": w.get("p0")}
+                 "w1": sum(map(weight, L)), "steps": steps_of(L), "p0": w.get("p0")}
             with open(path("history.jsonl"), "a", encoding="utf-8") as f:
                 f.write(json.dumps(h, ensure_ascii=False) + "\n")
-            own = [x for x in history() if not str(x.get("id", "")).startswith("proof:")]
-            if len(own) >= 10:               # enough works measured here: they replace the imported calibration
-                calibrate(own, write=True)
-        put(w)
         s = session(my_sid())
         if s.get("work") == w["id"]:
             s.update(work=None, final=w["id"], carry=0.0, calls=0)
             save(sess_path(my_sid()), s)
+    H = history()
+    if len(H) >= OWN_ENOUGH and not any(str(h.get("id", "")).startswith("proof:") for h in H):
+        calibrate(H[-200:], write=True)
     print(table(w))
 
 
@@ -564,10 +617,15 @@ def replay(h, p):
     """Forecast versus truth for one past work, at the start and at midway."""
     n0, n1 = int(h["n0"]), int(h["n1"])
     r = {"start": (forecast(p, 0, 0, 0, [h["w0"] / n0] * n0, w0=h["w0"], draws=600), h["active"])}
-    for k, (_, e) in enumerate(h["steps"], 1):
+    # midway: only works whose tasks were measured one by one, the rule the gauge itself follows
+    cum = [x[1] for x in h["steps"]]
+    own = [b - a for a, b in zip([0.0] + cum, cum)]
+    unit = h["w1"] / n1
+    for k, e in enumerate(cum, 1):
         if k * 2 >= n1 and k < n1 and h["active"] - e > 0.5:
-            unit = h["w1"] / n1
-            r["mid"] = (forecast(p, k * unit, k, e, [unit] * (n1 - k), w0=h["w1"], draws=600), h["active"] - e)
+            good = [t_ for t_ in own[:k] if t_ * 60 >= MIN_TASK]
+            if len(good) >= max(2, 0.67 * k):
+                r["mid"] = (forecast(p, len(good) * unit, len(good), sum(good), [unit] * (n1 - k), w0=h["w1"], draws=600), h["active"] - e)
             break
     return r
 
@@ -643,8 +701,8 @@ def tick_session(sid, now, w=None):
         target = w if own else (load(work_path(s["work"])) if s.get("work") else None)
         if target is None:
             s["carry"] = s.get("carry", 0.0) + gap
-        elif not target.get("closed"):
-            target["active"] += gap
+        elif not target.get("closed") and any(x["state"] == "doing" for x in target["tasks"]):
+            target["active"] += gap          # nothing running: the time belongs to something else
             doing = [x for x in target["tasks"] if x["state"] == "doing"]
             for x in doing:
                 x["active"] += gap / len(doing)
@@ -659,6 +717,7 @@ P="python3 {me}"
 - Any job of 3 or more steps: before working, `$P start "short title" -t "task" -t "L: bigger task" ...` (titles in the user's language, one observable result per task, sizes S M L XL, 3 to 12 tasks; append [AC1] and add --proof DIR when a proof-of-done contract exists). Skip it for questions and one-step jobs.
 - The moment a task is finished: `$P done T1` (the next one starts by itself). New work found: `$P add "task"`. Blocked on the user: `$P wait T3 --reason "..."`. At the end: `$P close`.
 - Never write a percentage, a count or a duration of your own: the script computes them and a hook shows the gauge to the user at the end of each turn. Do not repeat it in your text unless the user asks (`$P show`).
+- Subagents never declare or tick tasks: only the main agent does. A session follows one work at a time; another job: `start ... --replace`.
 - Work that resumes an open one: `$P use ID` instead of start."""
 
 
@@ -672,35 +731,72 @@ def attended(env=os.environ):
 
 
 def emit(**k):
-    print(json.dumps(k, ensure_ascii=False))
+    print(json.dumps(k))                     # ASCII: never at the mercy of the terminal encoding
 
 
 def context(event, text):
     emit(hookSpecificOutput={"hookEventName": event, "additionalContext": text})
 
 
+def woken(d):
+    return any(m in d.get("prompt", "")[:4000] for m in ("<task-notification>", "<agent-message", "[SYSTEM NOTIFICATION"))
+
+
 def on_hook(d):
     ev, sid, now = d.get("hook_event_name"), d.get("session_id", ""), time.time()
     if not safe(sid):
         return
-    sub = bool(d.get("agent_id"))
-    with locked():
+    sub, me = bool(d.get("agent_id")), os.path.realpath(__file__)
+    if ev == "SessionStart":
         s = session(sid)
-        if ev == "SessionStart":
-            mine = [w for w in works() if not w.get("closed") and (w["cwd"] == d.get("cwd") or w["id"] == s.get("work")) and now - w.get("updated", 0) < 14 * 86400]
-            txt = RULE.format(me=os.path.realpath(__file__))
-            if mine:
-                txt += "\nOpen works here: " + " | ".join(f"{w['id']} ({pct(w)} %)" for w in mine[-6:])
-            return context(ev, txt)
+        mine = [w for w in works() if not w.get("closed") and (w["cwd"] == d.get("cwd") or w["id"] == s.get("work")) and now - w.get("updated", 0) < 14 * 86400]
+        txt = RULE.format(me=me)
+        if mine:
+            txt += "\nOpen works here: " + " | ".join(f"{w['id']} ({pct(w)} %)" for w in mine[-6:])
+        context(ev, txt)
+        for f in glob.glob(path("sessions", "*")):      # 30 days without a sign of life
+            with contextlib.suppress(OSError):
+                if now - os.path.getmtime(f) > 30 * 86400:
+                    os.remove(f)
+        return
+    if ev == "Stop":
+        try:
+            with locked(1.0):
+                w, s = stop_session(d, sid, now)
+        except (Busy, OSError) as e:          # the gauge is still shown, from the last saved state
+            log(e)
+            s = session(sid)
+            w = load(work_path(s["work"])) if s.get("work") else None
+        if valid(w):
+            return emit(systemMessage=gauge(w))
+        if s.get("calls", 0) > NAG_UNDECLARED:
+            sep = " : " if lang() == "fr" else ": "
+            emit(systemMessage=f"{t()['undecl']}{sep}{s['calls']} {t()['acts']}, {dur((now - s.get('turn', now)) / 60)}")
+        return
+    with locked(1.0):
+        s = session(sid)
+        w = load(work_path(s["work"])) if s.get("work") else None
+        if s.get("work") and (not valid(w) or w.get("closed")):      # closed elsewhere: this session is free again
+            s["work"] = None
+            save(sess_path(sid), s)
         if ev == "UserPromptSubmit":
-            if s.get("bg"):
-                tick_session(sid, now)       # background work went on while the user was away
+            bg = s.get("bg")
+            if bg and (woken(d) or bg == "agents"):   # background work went on; a server left running is not work
+                tick_session(sid, now)
                 s = session(sid)
-            s.update(on=True, bg=False, last=now, turn=now, calls=0, final=None)
-            if not s.get("work"):
-                s["carry"] = 0.0
-            return save(sess_path(sid), s)
-        if ev == "PostToolUse":
+            s.update(on=True, bg=False, last=now)
+            if not woken(d) or "turn" not in s:
+                s.update(turn=now, calls=0, final=None)
+                if not s.get("work"):
+                    s["carry"] = 0.0
+            save(sess_path(sid), s)
+        elif ev in ("PreToolUse", "PermissionRequest"):   # a question or a permission: the user is thinking, not the agent
+            if not sub:
+                tick_session(sid, now)
+                s = session(sid)
+                s.update(on=False, last=now)
+                save(sess_path(sid), s)
+        elif ev == "PostToolUse":
             tick_session(sid, now)
             if sub:
                 return
@@ -708,49 +804,62 @@ def on_hook(d):
             s.update(on=True, last=now, bg=False)
             s["calls"], s["since"] = s.get("calls", 0) + 1, s.get("since", 0) + 1
             msg = None
-            me = os.path.realpath(__file__)
             if not s.get("work") and not s.get("final") and s["calls"] == NAG_UNDECLARED:
                 msg = f"proof-of-progress: {s['calls']} actions and no declared work. If this job has 3 or more steps, declare it now: python3 {me} start \"title\" -t \"task\" ... (tasks already finished included, then mark them done)."
             elif s.get("work") and s["since"] >= NAG_STALE:
                 s["since"] = 0
-                msg = f"proof-of-progress: {NAG_STALE} actions without an update of {s['work']}. Mark finished tasks (python3 {me} done T1), add found ones, or begin the right one."
+                msg = f"proof-of-progress: {NAG_STALE} actions without an update of {s['work']}. Mark finished tasks (python3 {me} done T1), add found ones, or begin the right one. If this is another job, close that one or `start ... --replace`."
             save(sess_path(sid), s)
-            return context(ev, msg) if msg else None
-        if ev == "Stop":
-            tick_session(sid, now)
-            s = session(sid)
-            bg = any(b.get("status", "running") == "running" for b in d.get("background_tasks") or [] if b.get("type") != "monitor")
-            s.update(on=bg, bg=bg, last=now)
-            wid, calls = s.get("work") or s.get("final"), s.get("calls", 0)
-            mins = (now - s.get("turn", now)) / 60
-            s["final"] = None
-            save(sess_path(sid), s)
-            w = load(work_path(wid)) if wid else None
-            if w:
-                return emit(systemMessage=gauge(w))
-            if calls > NAG_UNDECLARED:
-                return emit(systemMessage=f"{t()['undecl']} : {calls} {t()['acts']}, {dur(mins)}" if lang() == "fr" else f"{t()['undecl']}: {calls} {t()['acts']}, {dur(mins)}")
-            return
-        if ev == "SessionEnd":
+            if msg:
+                context(ev, msg)
+        elif ev == "SessionEnd":
             s.update(on=False, bg=False)
             if s.get("work") or s.get("turn"):
                 save(sess_path(sid), s)
+
+
+def stop_session(d, sid, now):
+    tick_session(sid, now)
+    s = session(sid)
+    kinds = [b.get("type") for b in d.get("background_tasks") or [] if b.get("status", "running") == "running" and b.get("type") != "monitor"]
+    bg = "agents" if any(k in ("subagent", "workflow", "teammate", "cloud session") for k in kinds) else "shell" if kinds else False
+    wid = s.get("work") or s.get("final")
+    s.update(on=bool(bg), bg=bg, last=now, final=None)
+    w = load(work_path(wid)) if wid else None
+    if s.get("work") and valid(w) and w.get("closed"):
+        s["work"] = None
+    save(sess_path(sid), s)
+    return w, s
+
+
+def log(e):
+    try:
+        os.makedirs(HOME, exist_ok=True)
+        with open(path("errors.log"), "a") as f:
+            f.write(f"{datetime.now().isoformat(timespec='seconds')} {type(e).__name__}: {e} (line {e.__traceback__.tb_lineno})\n")
+        return True
+    except OSError:
+        return False
 
 
 def cmd_hook(_):
     """A broken gauge must never break a session; its errors go to errors.log, shown by doctor."""
     if not attended():
         return
+    d = {}
     try:
-        on_hook(json.load(sys.stdin))
-    except Exception as e:                        # noqa: BLE001
-        with contextlib.suppress(OSError):
-            os.makedirs(HOME, exist_ok=True)
-            with open(path("errors.log"), "a") as f:
-                f.write(f"{datetime.now().isoformat(timespec='seconds')} {type(e).__name__}: {e} (line {e.__traceback__.tb_lineno})\n")
+        d = json.load(sys.stdin)
+        on_hook(d)
+    except Busy as e:
+        log(e)
+    except BaseException as e:                    # noqa: BLE001
+        log(e)
+        if isinstance(d, dict) and d.get("hook_event_name") == "Stop":
+            emit(systemMessage=f"proof-of-progress: gauge unavailable ({type(e).__name__}), run progress.py doctor")
 
 
-EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "SessionEnd")
+EVENTS = {"SessionStart": None, "UserPromptSubmit": None, "PreToolUse": "AskUserQuestion|ExitPlanMode", "PermissionRequest": None,
+          "PostToolUse": None, "Stop": None, "SessionEnd": None}
 
 
 def settings_file():
@@ -764,26 +873,41 @@ def cmd_hooks(a):
         if os.path.exists(f):
             sys.exit(f"{f} is not valid JSON, not touching it")
         cfg = {}
+    raw = open(f, encoding="utf-8").read() if os.path.exists(f) else ""
     before = json.dumps(cfg, sort_keys=True)
     hooks = cfg.setdefault("hooks", {})
-    ours = lambda h: "progress.py" in h.get("command", "") and h["command"].rstrip().endswith(" hook")
+
+    def ours(h):
+        c = h.get("command", "") if isinstance(h, dict) else ""
+        return MARK in c and "progress.py" in c
     for ev in list(hooks):
+        kept = []
         for g in hooks[ev]:
-            g["hooks"] = [h for h in g.get("hooks", []) if not ours(h)]
-        hooks[ev] = [g for g in hooks[ev] if g["hooks"]]
-        if not hooks[ev]:
+            rest = [h for h in g.get("hooks", []) if not ours(h)]
+            if len(rest) == len(g.get("hooks", [])):
+                kept.append(g)
+            elif rest:
+                kept.append(dict(g, hooks=rest))
+        if kept or not hooks[ev]:
+            hooks[ev] = kept
+        else:
             del hooks[ev]
     if not a.remove:
         me = os.path.abspath(__file__)
         home = os.path.expanduser("~")
         me = "$HOME" + me[len(home):] if me.startswith(home + os.sep) else me
-        for ev in EVENTS:
-            hooks.setdefault(ev, []).append({"hooks": [{"type": "command", "command": f'python3 "{me}" hook', "timeout": 10}]})
+        # a hook whose script is gone would exit 2 and block every prompt: it must end on 0 whatever happens
+        cmd = f'[ ! -f "{me}" ] || python3 "{me}" hook || true  # {MARK}'
+        for ev, matcher in EVENTS.items():
+            g = {"hooks": [{"type": "command", "command": cmd, "timeout": 5}]}
+            hooks.setdefault(ev, []).append(dict({"matcher": matcher}, **g) if matcher else g)
     if not hooks:
         del cfg["hooks"]
     if json.dumps(cfg, sort_keys=True) == before:
         print(f"unchanged: {f}")
         return
+    if os.path.exists(f) and open(f, encoding="utf-8").read() != raw:
+        sys.exit(f"{f} was changed by someone else just now, run this again")
     if os.path.exists(f):
         shutil.copy2(f, f + ".before-progress")
         mode = os.stat(f).st_mode & 0o777
@@ -803,7 +927,17 @@ def cmd_doctor(_):
     except OSError:
         err = []
     print(f"errors logged: {len(err)}" + "".join("\n  " + e for e in err[-5:]))
-    sys.exit(0 if len(on) == len(EVENTS) and not err else 1)
+    try:
+        with locked(2):
+            save(path("sessions", ".probe"), {})
+        os.remove(path("sessions", ".probe"))
+        rw = True
+    except (OSError, Busy) as e:
+        rw = False
+        print(f"store not writable: {e}")
+    broken = [f for f in glob.glob(path("works", "*.json")) if not valid(load(f))]
+    print(f"broken work files: {len(broken)}" + "".join("\n  " + f for f in broken))
+    sys.exit(0 if len(on) == len(EVENTS) and not err and rw and not broken else 1)
 
 
 def cmd_lang(a):
@@ -829,7 +963,7 @@ def main():
         p = sub.add_parser(name, help=help_)
         p.set_defaults(fn=fn)
         return p
-    p = add("start", cmd_start, "declare a work and its tasks"); p.add_argument("title"); p.add_argument("-t", "--task", action="append", required=True); p.add_argument("--proof", help="folder holding .proof/")
+    p = add("start", cmd_start, "declare a work and its tasks"); p.add_argument("title"); p.add_argument("-t", "--task", action="append", required=True); p.add_argument("--proof", help="folder holding .proof/"); p.add_argument("--replace", action="store_true", help="leave the open work of this session")
     p = add("add", mutate(do_add), "add tasks found on the way"); p.add_argument("task", nargs="+")
     p = add("begin", mutate(do_begin), "start tasks"); p.add_argument("ids", nargs="+")
     p = add("done", mutate(do_done), "finish tasks"); p.add_argument("ids", nargs="+")
@@ -848,7 +982,10 @@ def main():
     add("hook", cmd_hook, "hook entry point"); add("doctor", cmd_doctor, "check the installation"); add("statusline", cmd_statusline, "one line for a status line")
     p = add("lang", cmd_lang, "language of the gauge"); p.add_argument("lang", choices=["fr", "en"])
     a = ap.parse_args()
-    a.fn(a)
+    try:
+        a.fn(a)
+    except Busy as e:
+        sys.exit(f"{e}, try again")
 
 
 if __name__ == "__main__":

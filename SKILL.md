@@ -27,10 +27,12 @@ Added work is shown as added. Waiting on the user is not working time.
 1. **Declare, before working**, for any job of three or more steps:
    `$P start "Short title" -t "S: first result" -t "second result [AC1,AC2]" -t "L: big one" --proof DIR`
    Titles in the user's language. One task = one result someone could check, 3 to 12 of them. Size S, M (default), L, XL: relative effort, never minutes. Include the checking, publishing and reporting tasks, they are real work. `[AC1]` and `--proof DIR` link a proof-of-done contract. The first task starts at once.
-2. **Mark as it happens**: `$P done T1` the moment the result exists (the next task starts by itself), `$P begin T4` to change order. Never mark several at the end in one go: the time learned would be false.
+2. **Mark as it happens**: `$P done T1` the moment the result exists (the next task starts by itself), `$P begin T4` to change order. Do not save them all for the end: the time learned would be vague.
 3. **Found more work?** `$P add "new task"`. It shows as added on the way. Do not hide it inside another task.
 4. **Blocked on someone**: `$P wait T3 --reason "price to choose"` (`--on name` if not the user). Dropped by the user: `$P drop T5 --reason "..."`.
 5. **End**: `$P close`. Refused while tasks are open, or while the linked proof-of-done verdict is not DONE. The duration joins the history and sharpens the next forecast.
+
+A session follows one work at a time (`start --replace` to switch, `use` to come back). Subagents never declare or tick: the main agent does it when they report.
 
 Resuming in another session: `$P list`, then `$P use ID`. A question or a one-step job needs none of this.
 

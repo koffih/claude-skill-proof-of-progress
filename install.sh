@@ -109,6 +109,10 @@ if [ "$MODE" = uninstall ]; then
     echo "refusing to remove $TARGET: it is not a clone of $REPO. Remove it by hand if intended." >&2
     exit 1
   fi
+  # Take the hooks out of the settings first, when this is the copy they point to.
+  if [ "$(dirname "$BASE")" = "$(readlink -f "$(as_owner sh -c 'echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"')")" ] && command -v python3 >/dev/null; then
+    as_owner python3 "$TARGET/scripts/progress.py" hooks --remove || echo "could not edit the settings: the hooks left there do nothing once the skill is gone" >&2
+  fi
   as_owner rm -rf -- "$TARGET"
   echo "removed: $TARGET"
   exit 0

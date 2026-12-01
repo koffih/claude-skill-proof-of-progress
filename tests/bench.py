@@ -57,7 +57,7 @@ check("time inside a turn is active", 700 < w["active"] < 735, w["active"])
 check("time lands on the running task", 590 < w["tasks"][0]["active"] < 615, w["tasks"][0])
 hook("Stop"); shift("s1", 7200); hook("UserPromptSubmit")
 check("waiting for the user is excluded", abs(store("works", "pay-page")["active"] - w["active"]) < 5)
-hook("Stop", background_tasks=[{"type": "shell", "status": "running"}]); shift("s1", 900); hook("UserPromptSubmit")
+hook("Stop", background_tasks=[{"type": "shell", "status": "running"}]); shift("s1", 900); hook("UserPromptSubmit", prompt="<task-notification> finished")
 check("background work is counted", 880 < store("works", "pay-page")["active"] - w["active"] < 920)
 shift("s1", 90000); hook("PostToolUse")
 check("a dead night is capped", store("works", "pay-page")["active"] - w["active"] < 900 + 1900)
@@ -87,7 +87,8 @@ before = store("works", "second")["updated"]
 check("stop shows the gauge even without an update", "0/3 tasks" in json.loads(hook("Stop"))["systemMessage"])
 
 # proofs
-pd = TMP + "/proj/.proof"; os.makedirs(pd)
+out = run("start", "Nowhere", "-t", "a", "--proof", TMP + "/nowhere", rc=1, CLAUDE_CODE_SESSION_ID="s2"); check("S7 start refuses a missing proof folder", "acceptance.md" in out, out)
+pd = TMP + "/proj/.proof"; os.makedirs(pd); open(pd + "/acceptance.md", "w").write("# x\n\n## Criteria\n\n- AC1 :: a thing can be seen :: unit :: run: false\n")
 open(pd + "/receipts.jsonl", "w").write(json.dumps({"id": "AC1", "kind": "run", "exit": 1}) + "\n")
 run("start", "Proved", "-t", "x [AC1]", "-t", "y", "--proof", TMP + "/proj", CLAUDE_CODE_SESSION_ID="s2")
 out = run("done", "T1", CLAUDE_CODE_SESSION_ID="s2"); check("done with a failing proof is not proven", "0 proven" in out, out)
@@ -113,6 +114,74 @@ sp = importlib.util.spec_from_file_location("pg", P); os.environ["PROGRESS_HOME"
 check("tasks ticked after the fact do not shrink the forecast to nothing", pg.estimate(w)[0] > 4, (one, pg.estimate(w)))
 n0 = len(open(TMP + "/store/history.jsonl").readlines()); run("done", "T4", "T5", "T6", **e); run("close", **e)
 check("and do not enter the history", len(open(TMP + "/store/history.jsonl").readlines()) == n0)
+
+# ---- regressions from the independent check
+import time, fcntl
+def fresh(sid, *tasks):
+    e = {"CLAUDE_CODE_SESSION_ID": sid}; hook("UserPromptSubmit", sid=sid)
+    run("start", sid, *sum((["-t", x] for x in tasks or "ab"), []), **e); return e
+act = lambda wid: store("works", wid)["active"]
+e = fresh("ask")
+for _ in range(3):
+    hook("PreToolUse", sid="ask", tool_name="AskUserQuestion"); shift("ask", 1680); hook("PostToolUse", sid="ask", tool_name="AskUserQuestion")
+check("B3 questions inside a turn are not work", act("ask") < 5, act("ask"))
+hook("PermissionRequest", sid="ask"); shift("ask", 1500); hook("PostToolUse", sid="ask"); check("B3 permission prompts are not work", act("ask") < 5, act("ask"))
+for _ in range(5):
+    hook("Stop", sid="ask", background_tasks=[{"type": "shell", "status": "running"}]); shift("ask", 3300); hook("UserPromptSubmit", sid="ask", prompt="hello")
+check("B3 a server left running is not work", act("ask") < 5, act("ask"))
+hook("Stop", sid="ask", background_tasks=[{"type": "subagent", "status": "running"}]); shift("ask", 600); hook("UserPromptSubmit", sid="ask", prompt="hello")
+check("B3 subagents at work are counted", 590 < act("ask") < 615, act("ask"))
+
+e = fresh("par"); out = run("start", "Sub", "-t", "x", rc=1, **e); check("B5 a second start is refused", "already follows par" in out, out)
+run("start", "Sub", "-t", "x", "--replace", **e); run("use", "par", **e); check("B5 and the first work can come back", "1/2" in run("done", "T1", **e))
+check("B5 ticks go to the right work", store("works", "par")["tasks"][0]["state"] == "done" and store("works", "sub")["tasks"][0]["state"] == "doing")
+
+e = fresh("idle"); shift("idle", 120); run("done", "T1", **e); shift("idle", 120); run("done", "T2", **e)
+for _ in range(6):
+    hook("UserPromptSubmit", sid="idle"); shift("idle", 1200); hook("PostToolUse", sid="idle"); hook("Stop", sid="idle")
+check("S1 unrelated turns after the last task are not charged", act("idle") < 250, act("idle"))
+k = len(open(TMP + "/store/history.jsonl").readlines()); run("close", **e); run("close", "--work", "idle", rc=1, **e); run("close", "--work", "idle", rc=1, **e)
+check("S2 closing three times records once", len(open(TMP + "/store/history.jsonl").readlines()) == k + 1)
+check("S2 a closed work refuses tasks", "is closed" in run("add", "z", "--work", "idle", rc=1, **e))
+e = fresh("sh1"); run("use", "sh1", CLAUDE_CODE_SESSION_ID="sh2"); run("close", "--force", "x", **e)
+o = [hook("UserPromptSubmit", sid="sh2") + hook("Stop", sid="sh2") for _ in range(3)]
+check("S3 a work closed elsewhere is not repeated every turn", sum(map(bool, o)) <= 1, o)
+
+def six(sid, batch):
+    e = fresh(sid, *"abcdef")
+    if batch:
+        shift(sid, 1800); run("done", "T1", "T2", "T3", **e)
+    else:
+        for i in (1, 2, 3):
+            shift(sid, 600); run("done", f"T{i}", **e)
+    return pg.estimate(store("works", sid))[0]
+x, y = six("bat", True), six("one", False)
+check("S4 ticking in a batch or one by one gives the same forecast", abs(x / y - 1) < .1, (x, y))
+open(TMP + "/store/works/bad.json", "w").write('{"id": "x"}')
+check("S6 a broken work file does not silence the others", "proof-of-progress is on" in hook("SessionStart", sid="s7") and "Open works" in hook("SessionStart", sid="s7"))
+os.remove(TMP + "/store/works/bad.json")
+check("S6 gauge survives an ASCII terminal", "tasks" in hook("Stop", sid="one", env={"PYTHONIOENCODING": "ascii"}))
+
+lf = open(TMP + "/store/.lock", "w"); fcntl.flock(lf, fcntl.LOCK_EX); q = time.time()
+out = hook("PostToolUse", sid="one"); g1 = time.time() - q; out = hook("Stop", sid="one"); lf.close()
+check("B2 a held lock costs about a second, not the session", g1 < 2 and time.time() - q < 4, g1)
+check("B2 and the gauge is still shown", "3/6" in out, out)
+check("B2 and it is logged", "Busy" in open(TMP + "/store/errors.log").read())
+
+# B1: the installed command, script gone
+run("hooks"); cmd = json.load(open(TMP + "/cfg/settings.json"))["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]; run("hooks", "--remove")
+gone = cmd.replace(os.path.basename(HERE), "gone"); rr = subprocess.run(["bash", "-c", gone], input="{}", capture_output=True, text=True)
+check("B1 script gone: exit 0 and silence", gone != cmd and rr.returncode == 0 and not rr.stdout + rr.stderr, (rr.returncode, rr.stderr))
+rr = subprocess.run(["sh", "-c", cmd], input="{{", capture_output=True, text=True, env=ENV); check("B1 the live command runs under sh", rr.returncode == 0, rr.stderr)
+
+# B4: a job exactly on pace, 8 tasks of 3.5 min, calibration as measured on real works
+json.dump({"start": .62, "start50": .62, "mid": .95, "mid50": .5}, open(TMP + "/store/calibration.json", "w"))
+jobs = []
+for k in range(8):
+    jobs.append(pg.estimate({"tasks": [dict(size="M", state="done" if i < k else "doing" if i == k else "todo", active=210.0 * (i < k)) for i in range(8)], "w0": 8, "active": 210.0 * k}))
+check("B4 on pace, the time left never rises", all(b <= a * 1.05 for a, b in zip([j[1] for j in jobs], [j[1] for j in jobs][1:])) and all(b <= a * 1.1 for a, b in zip([j[0] for j in jobs], [j[0] for j in jobs][1:])), jobs)
+check("B4 halfway the bound is within 3 times the truth (14 min)", 7 < jobs[4][0] < 28 and jobs[4][1] < 42, jobs[4])
+os.remove(TMP + "/store/calibration.json")
 
 # two sessions
 run("start", "Third", "-t", "a", CLAUDE_CODE_SESSION_ID="s3")
@@ -148,7 +217,7 @@ sf = TMP + "/cfg/settings.json"
 orig = {"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}
 json.dump(orig, open(sf, "w")); os.chmod(sf, 0o640)
 run("hooks"); one = open(sf).read(); run("hooks")
-check("install twice equals once", open(sf).read() == one and one.count("progress.py") == 5, one)
+check("install twice equals once", open(sf).read() == one and one.count("progress.py") == 14, one)
 check("other hooks and file mode kept", "echo mine" in one and os.stat(sf).st_mode & 0o777 == 0o640)
 run("hooks", "--remove"); check("remove restores the file", json.load(open(sf)) == orig, open(sf).read())
 open(sf, "w").write("{bad"); out = run("hooks", rc=1); check("invalid settings are not touched", open(sf).read() == "{bad")
