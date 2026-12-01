@@ -68,7 +68,7 @@ out = run("add", "fix the footer")
 check("scope added is shown, not hidden", "+1 added" in out and "1/4" in out and "44 %" in out, out)
 out = run("wait", "T3", "--reason", "server password")
 check("what waits on the user is named", "waiting on you: server password" in out, out)
-run("done", "T2"); out = run("drop", "T4", "--reason", "not wanted")
+shift("s1", 60); run("done", "T2"); out = run("drop", "T4", "--reason", "not wanted")
 check("dropped task leaves the count", "2/3" in out, out)
 check("only a waiting task left: no time is promised", "nothing can move" in out and "left about" not in out, out)
 out = run("close", rc=1)
@@ -102,6 +102,17 @@ for i in range(10):
     e = {"CLAUDE_CODE_SESSION_ID": f"c{i}"}
     run("start", f"W{i}", "-t", "a", "-t", "b", **e); hook("UserPromptSubmit", sid=f"c{i}"); shift(f"c{i}", 300); run("done", "T1", **e); shift(f"c{i}", 300); run("done", "T2", **e); run("close", **e)
 check("ten measured works write their own calibration", os.path.exists(TMP + "/store/calibration.json"))
+
+# tasks ticked after the fact
+e = {"CLAUDE_CODE_SESSION_ID": "late"}
+run("start", "Late", *sum((["-t", x] for x in "abcdef"), []), **e); one = store("works", "late")["p0"]
+run("done", "T1", "T2", "T3", **e); w = store("works", "late")
+os.remove(TMP + "/store/calibration.json")
+import importlib.util
+sp = importlib.util.spec_from_file_location("pg", P); os.environ["PROGRESS_HOME"] = TMP + "/store"; pg = importlib.util.module_from_spec(sp); sp.loader.exec_module(pg)
+check("tasks ticked after the fact do not shrink the forecast to nothing", pg.estimate(w)[0] > 4, (one, pg.estimate(w)))
+n0 = len(open(TMP + "/store/history.jsonl").readlines()); run("done", "T4", "T5", "T6", **e); run("close", **e)
+check("and do not enter the history", len(open(TMP + "/store/history.jsonl").readlines()) == n0)
 
 # two sessions
 run("start", "Third", "-t", "a", CLAUDE_CODE_SESSION_ID="s3")

@@ -7,7 +7,7 @@ if pid == 0:
     os.chdir(cwd)
     os.execvpe("claude", ["claude", "--model", "haiku", "--allowedTools", "Bash", "Write", "Read"], {**env, "TERM": "xterm-256color"})
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 220, 0, 0))
-buf, sent, t0, last, hit = "", 0, time.time(), time.time(), None
+buf, sent, t0, last, hit, trusted, plain = "", 0, time.time(), time.time(), None, False, ""
 while time.time() - t0 < limit:
     if select.select([fd], [], [], 0.5)[0]:
         try:
@@ -15,6 +15,8 @@ while time.time() - t0 < limit:
         except OSError:
             break
         last = time.time()
+    if not trusted and "trustthisfolder" in plain.replace(" ", ""):      # the empty folder made by the test
+        trusted = True; os.write(fd, b"\x1b[B"); time.sleep(.5); os.write(fd, b"\r"); t0 = time.time()
     if sent == 0 and time.time() - t0 > 12:
         os.write(fd, prompt.encode()); sent = time.time()
     elif sent and sent > 0 and time.time() - sent > 2:

@@ -16,6 +16,7 @@ PRIOR = {"mu": math.log(3.5), "tau": 1.24, "sigma": 0.9, "n": 10}
 GROWTH = [1.0] * 7 + [1.2, 1.4, 1.8]     # final task count / first task count
 GAP_CAP = 30 * 60                        # a longer silence inside a turn is not work
 BG_CAP = 60 * 60                         # same, while background tasks are running
+MIN_TASK = 20                            # seconds; below, a finished task was not measured
 NAG_UNDECLARED, NAG_STALE = 6, 25        # tool calls before reminding the agent
 MARK = "proof-of-progress"
 
@@ -205,12 +206,17 @@ def correction(frac, suffix=""):
     return a ** (1 - f) * b ** f
 
 
+def measured(tasks):
+    return [x for x in tasks if x["active"] >= MIN_TASK]
+
+
 def estimate(w):
     L = live(w)
     done = [x for x in L if x["state"] == "done"]
     todo = [weight(x) for x in L if x["state"] in ("todo", "waiting")]
     cur = [(weight(x), x["active"] / 60) for x in L if x["state"] == "doing"]
-    p50, p80 = forecast(params(history()), sum(map(weight, done)), len(done), w["active"] / 60, todo, cur, w.get("w0"))
+    seen = measured(done)                # tasks ticked after the fact carry no time: they say nothing about the pace
+    p50, p80 = forecast(params(history()), sum(map(weight, seen)), len(seen), sum(x["active"] for x in seen + [y for y in L if y["state"] == "doing"]) / 60, todo, cur, w.get("w0"))
     frac = sum(map(weight, done)) / max(0.01, sum(map(weight, L)))
     p50 *= correction(frac, "50")
     return p50, max(p50, p80 * correction(frac))
@@ -459,7 +465,7 @@ def cmd_close(a):
             sys.exit(f"proof verdict is {v}: the work is not closed. Prove it, or close with --force \"reason\".")
         w.update(closed=time.time(), verdict=v, forced=a.force)
         L = [x for x in live(w) if x["state"] == "done"]
-        if not a.force and L and w["active"] > 30:
+        if not a.force and L and w["active"] > 30 and sum(map(weight, measured(L))) >= 0.67 * sum(map(weight, L)):
             h = {"id": w["id"], "at": w["created"], "active": round(w["active"] / 60, 2), "n0": w["n0"], "n1": len(L), "w0": w["w0"],
                  "w1": sum(map(weight, L)), "steps": w["steps"], "p0": w.get("p0")}
             with open(path("history.jsonl"), "a", encoding="utf-8") as f:
