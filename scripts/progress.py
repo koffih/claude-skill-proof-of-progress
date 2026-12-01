@@ -96,7 +96,8 @@ def sess_path(sid):
 
 
 def session(sid):
-    return load(sess_path(sid), {}) if safe(sid) else {}
+    s = load(sess_path(sid), {}) if safe(sid) else {}
+    return s if isinstance(s, dict) else {}
 
 
 def work_path(wid):
@@ -151,7 +152,7 @@ def coarse(m):
     return max(1, round(m / step) * step)
 
 
-def history():
+def history(everything=False):
     out = []
     try:
         for line in open(path("history.jsonl"), encoding="utf-8"):
@@ -161,7 +162,7 @@ def history():
         pass
     out = [h for h in out if h.get("active", 0) > 0.5 and h.get("w1", 0) > 0]
     own = [h for h in out if not str(h.get("id", "")).startswith("proof:")]
-    return own if len(own) >= OWN_ENOUGH else out    # enough works measured task by task: they replace the imported ones
+    return own if len(own) >= OWN_ENOUGH and not everything else out    # enough works measured task by task: they replace the imported ones
 
 
 def params(hist):
@@ -515,6 +516,9 @@ def cmd_close(a):
         w = current(w["id"])
         if w.get("closed"):
             sys.exit(f"{w['id']} is already closed")
+        late = [x["id"] for x in live(w) if x["state"] != "done"]
+        if late and not a.force:             # added while the verdict was being computed
+            sys.exit(f"open tasks: {', '.join(late)}. Finish or drop them, or close with --force \"reason\".")
         L = [x for x in live(w) if x["state"] == "done"]
         w.update(closed=time.time(), verdict=v, forced=a.force)
         w["updated"] = time.time()
@@ -604,7 +608,7 @@ def cmd_import(a):
                 out[i] = {"id": "proof:" + w["d"], "at": w["t0"], "active": act(w["t1"]), "n0": w["n0"], "w0": w["n0"], "n1": n1, "w1": n1,
                           "steps": [[1, act(x)] for x in w["first"]]}
     with locked():
-        keep = [h for h in history() if not str(h.get("id", "")).startswith("proof:")]
+        keep = [h for h in history(everything=True) if not str(h.get("id", "")).startswith("proof:")]
         rows = [out[i] for i in sorted(out)] + keep
         with open(path("history.jsonl.tmp"), "w", encoding="utf-8") as f:
             f.writelines(json.dumps(h, ensure_ascii=False) + "\n" for h in rows)
@@ -636,8 +640,9 @@ def q80(xs):
     return xs[min(len(xs) - 1, math.ceil(0.8 * (len(xs) + 1)) - 1)]
 
 
-def clamp(x):
-    return round(min(6.0, max(0.5, x)), 3)
+def clamp(x, n):
+    """Bounded, and pulled toward 1 when learned on few works."""
+    return round(min(6.0, max(0.5, x)) ** (n / (n + 30)), 3)
 
 
 def calibrate(hist, write=False):
@@ -648,15 +653,15 @@ def calibrate(hist, write=False):
     cal = {}
     for k, v in rows.items():
         if len(v) >= 10:
-            cal[k] = clamp(q80([y / max(.1, f[1]) for f, y in v]))
-            cal[k + "50"] = clamp(st.median(y / max(.1, f[0]) for f, y in v))
+            cal[k] = clamp(q80([y / max(.1, f[1]) for f, y in v]), len(v))
+            cal[k + "50"] = clamp(st.median(y / max(.1, f[0]) for f, y in v), len(v))
     if write:
         save(path("calibration.json"), dict(cal, n=len(hist)))
     return rows, cal
 
 
 def cmd_backtest(a):
-    H = sorted(history(), key=lambda h: h.get("at", 0))
+    H = sorted(history(everything=True), key=lambda h: h.get("at", 0))
     if len(H) < 20:
         sys.exit(f"only {len(H)} past works: not enough to test anything")
     ok = len(H) >= a.min_works
@@ -667,10 +672,10 @@ def cmd_backtest(a):
             print(f"  {k}: {len(v)} cases, too few")
             continue
         r = [y / max(.1, f[1]) for f, y in v]
-        cov = sum(x <= clamp(q80(r[:i] + r[i + 1:])) for i, x in enumerate(r)) / len(r)
+        cov = sum(x <= clamp(q80(r[:i] + r[i + 1:]), len(r) - 1) for i, x in enumerate(r)) / len(r)
         raw = sum(x <= 1 for x in r) / len(r)
         c = [y / max(.1, f[0]) for f, y in v]
-        c = [x / clamp(st.median(c[:i] + c[i + 1:])) for i, x in enumerate(c)]
+        c = [x / clamp(st.median(c[:i] + c[i + 1:]), len(c) - 1) for i, x in enumerate(c)]
         half = sum(x <= 1 for x in c) / len(c)
         err = st.median(abs(math.log(max(.01, x))) for x in c)
         print(f"  {k:<5} n={len(v):<4} under P80: {cov:.0%} calibrated, {raw:.0%} raw; under P50: {half:.0%}; typical P50 error: x{math.exp(err):.1f}")
@@ -798,10 +803,11 @@ def on_hook(d):
                 save(sess_path(sid), s)
         elif ev == "PostToolUse":
             tick_session(sid, now)
-            if sub:
-                return
             s = session(sid)
-            s.update(on=True, last=now, bg=False)
+            s.update(on=True, last=now)          # someone is working again, subagents included
+            if sub:
+                return save(sess_path(sid), s)
+            s["bg"] = False
             s["calls"], s["since"] = s.get("calls", 0) + 1, s.get("since", 0) + 1
             msg = None
             if not s.get("work") and not s.get("final") and s["calls"] == NAG_UNDECLARED:

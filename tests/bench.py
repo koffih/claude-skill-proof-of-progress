@@ -147,6 +147,18 @@ e = fresh("sh1"); run("use", "sh1", CLAUDE_CODE_SESSION_ID="sh2"); run("close", 
 o = [hook("UserPromptSubmit", sid="sh2") + hook("Stop", sid="sh2") for _ in range(3)]
 check("S3 a work closed elsewhere is not repeated every turn", sum(map(bool, o)) <= 1, o)
 
+e = fresh("den"); hook("PermissionRequest", sid="den"); hook("PostToolUse", sid="den", agent_id="x"); shift("den", 600); hook("PostToolUse", sid="den", agent_id="x")
+check("M4 subagents working after a denied prompt are counted", 590 < act("den") < 615, act("den"))
+open(TMP + "/store/sessions/nul.json", "w").write("null"); check("M9 a null session file is harmless", hook("UserPromptSubmit", sid="nul") + hook("Stop", sid="nul") == "")
+check("M3 the backtest keeps reading the whole past", len(pg.history(everything=True)) >= 10)
+check("M2 a factor learned on few works stays near 1", pg.clamp(.5, 11) > .8 and pg.clamp(.5, 1000) < .52)
+# M1: a task added while the verdict is being computed
+eng = TMP + "/eng.py"; open(eng, "w").write("import time; time.sleep(2); print('VERDICT: DONE')")
+e = {"CLAUDE_CODE_SESSION_ID": "late2"}; run("start", "Race", "-t", "a", "--proof", TMP + "/proj", **e); run("done", "T1", **e)
+pc = subprocess.Popen([sys.executable, "-c", f"import sys; sys.path.insert(0, {HERE + '/scripts'!r}); import progress as p; p.proof_engine = lambda: {eng!r}; sys.argv = ['progress.py', 'close']; p.main()"], env={**ENV, **e}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+time.sleep(1); run("add", "late task", **e); out = pc.communicate()[0]
+check("M1 a task added during close keeps the work open", pc.returncode == 1 and "T2" in out and not store("works", "race").get("closed"), out)
+
 def six(sid, batch):
     e = fresh(sid, *"abcdef")
     if batch:
